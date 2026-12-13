@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Carousel, CarouselContent, CarouselItem, CarouselPrevious, CarouselNext, type CarouselApi } from "@/components/ui/carousel";
 import { Mail, MessageSquare, Check, User, AlertCircle, Pencil, Camera, X, Mic, Loader2, BookUser } from "lucide-react";
 import { toast } from "sonner";
-import { isContactPickerSupported, pickContact, pickerErrorReason } from "@/lib/contactPicker";
+import { isContactPickerSupported, pickContact, pickerErrorReason, findExistingRecipient } from "@/lib/contactPicker";
 import ContactDetailsChooser from "@/components/ContactDetailsChooser";
 import { getSmsCapability, type SmsCapability } from "@/lib/deviceCapabilities";
 import { useMembership, FREE_WORDS_TOTAL } from "@/hooks/useMembership";
@@ -521,29 +521,30 @@ export default function MessageComposer({ onBack, prefill }: MessageComposerProp
   const handleNudgeSave = async () => {
     if (!selectedRecipient || !nudgeValue.trim()) return;
     const isImported = selectedRecipient.id.startsWith("__imported__");
-    if (nudgeField === "email") {
-      const val = nudgeValue.trim();
-      if (!isLikelyValidEmail(val)) {
-        toast.error("That email looks incomplete — double-check it (missing .com or .net?)");
+    const val = nudgeValue.trim();
+    const field = nudgeField === "email" ? "email" : "phone";
+    if (field === "email" && !isLikelyValidEmail(val)) {
+      toast.error("That email looks incomplete — double-check it (missing .com or .net?)");
+      return;
+    }
+    if (!isImported) {
+      const { error } = await supabase
+        .from("recipients")
+        .update(field === "email" ? { email: val } : { phone: val })
+        .eq("id", selectedRecipient.id);
+      if (error) {
+        console.error("Nudge save failed:", error);
+        toast.error(`We couldn't save that ${field === "email" ? "email" : "number"}. Nothing was changed. Check your connection and try again.`);
         return;
       }
-      setRecipientEmail(val);
-      if (!isImported) {
-        await supabase.from("recipients").update({ email: val }).eq("id", selectedRecipient.id);
-      }
-      setSelectedRecipient({ ...selectedRecipient, email: val } as Recipient);
-    } else {
-      const val = nudgeValue.trim();
-      setRecipientPhone(val);
-      if (!isImported) {
-        await supabase.from("recipients").update({ phone: val }).eq("id", selectedRecipient.id);
-      }
-      setSelectedRecipient({ ...selectedRecipient, phone: val } as Recipient);
     }
+    if (field === "email") setRecipientEmail(val);
+    else setRecipientPhone(val);
+    setSelectedRecipient({ ...selectedRecipient, [field]: val } as Recipient);
     setNudgeField(null);
     setNudgeInputVisible(false);
     setNudgeValue("");
-    toast.success("Contact updated!");
+    toast.success(isImported ? "Added. It will be saved to People when you send." : "Contact updated!");
   };
 
   const handleNudgeDismiss = async () => {
@@ -582,49 +583,48 @@ export default function MessageComposer({ onBack, prefill }: MessageComposerProp
         ...(recipientPhone ? { phone: recipientPhone } : {}),
       };
 
-      // Deduplicate recipients: match on user_id + email, or user_id + phone if no email
+      // Save the contact (matched by email any case, or phone by digits).
+      // A failed contact save never blocks or undoes the send.
       let recipientRow: { id: string } | null = null;
-
-      if (recipientEmail) {
-        const { data: existing } = await supabase
+      let contactSaveFailed = false;
+      try {
+        const { data: rows, error: rowsError } = await supabase
           .from("recipients")
-          .select("id")
-          .eq("user_id", user.id)
-          .eq("email", recipientEmail)
-          .maybeSingle();
-
+          .select("id, email, phone")
+          .eq("user_id", user.id);
+        if (rowsError) throw rowsError;
+        const existing = findExistingRecipient(
+          (rows ?? []) as Array<{ id: string; email: string | null; phone: string | null }>,
+          { email: recipientEmail, phone: recipientPhone },
+        );
         if (existing) {
-          await supabase.from("recipients").update({
+          const { error: updError } = await supabase.from("recipients").update({
             last_contacted_at: new Date().toISOString(),
-            ...(recipientName ? { name: recipientName } : {}),
-            ...(recipientPhone ? { phone: recipientPhone } : {}),
+            name: recipientName || undefined,
+            email: recipientEmail || undefined,
+            phone: recipientPhone || undefined,
           }).eq("id", existing.id);
-          recipientRow = existing;
+          if (updError) throw updError;
+          recipientRow = { id: existing.id };
+        } else if (recipientEmail || recipientPhone) {
+          const { data: inserted, error: insError } = await supabase
+            .from("recipients")
+            .insert({
+              user_id: user.id,
+              last_contacted_at: new Date().toISOString(),
+              name: recipientName || null,
+              email: recipientEmail || null,
+              phone: recipientPhone || null,
+            })
+            .select("id")
+            .single();
+          if (insError || !inserted) throw insError ?? new Error("No row returned");
+          recipientRow = inserted;
         }
-      } else if (recipientPhone) {
-        const { data: existing } = await supabase
-          .from("recipients")
-          .select("id")
-          .eq("user_id", user.id)
-          .eq("phone", recipientPhone)
-          .maybeSingle();
-
-        if (existing) {
-          await supabase.from("recipients").update({
-            last_contacted_at: new Date().toISOString(),
-            ...(recipientName ? { name: recipientName } : {}),
-          }).eq("id", existing.id);
-          recipientRow = existing;
-        }
-      }
-
-      if (!recipientRow) {
-        const { data: inserted } = await supabase
-          .from("recipients")
-          .insert([recipientData as { user_id: string; name?: string; email?: string; phone?: string; last_contacted_at?: string }])
-          .select("id")
-          .single();
-        recipientRow = inserted;
+      } catch (contactErr) {
+        console.error("Contact save at send failed:", contactErr);
+        contactSaveFailed = true;
+        recipientRow = null;
       }
 
       const visual = selectedVisual !== null ? activeVisuals[selectedVisual] : null;
@@ -797,6 +797,9 @@ export default function MessageComposer({ onBack, prefill }: MessageComposerProp
       setSending(false);
       setSent(true);
       void refreshMembership();
+      if (contactSaveFailed) {
+        toast.warning(`Your message was sent, but we couldn't save ${recipientName || "this person"} to People. You can add them from the People tab.`);
+      }
     } catch (err) {
       console.error("Send error:", err);
       setSendError(true);
