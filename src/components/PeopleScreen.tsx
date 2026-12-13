@@ -6,7 +6,14 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Heart, Search, MoreVertical, Pencil, Trash2, UserPlus, Upload, X, BookUser, Merge } from "lucide-react";
 import { toast } from "sonner";
-import { isContactPickerSupported, pickContact } from "@/lib/contactPicker";
+import {
+  isContactPickerSupported,
+  pickContact,
+  pickContacts,
+  pickerErrorReason,
+  findExistingRecipient,
+  firstUsable,
+} from "@/lib/contactPicker";
 import ContactDetailsChooser from "@/components/ContactDetailsChooser";
 import MergeContactsDialog from "@/components/MergeContactsDialog";
 import type { Tab } from "@/components/BottomNav";
@@ -65,6 +72,9 @@ function daysAgoLabel(dateStr: string | null): string {
   return `Encouraged ${days} days ago`;
 }
 
+type SaveStatus = "added" | "updated" | "failed";
+type ExistingRow = { id: string; email: string | null; phone: string | null };
+
 interface PeopleScreenProps {
   onSelectContact: (prefill: PrefilledRecipient) => void;
 }
@@ -84,6 +94,8 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
 
   const [pickerChoice, setPickerChoice] = useState<{ name?: string; emails: string[]; phones: string[] } | null>(null);
 
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+
   const applyPickedToAddForm = (name: string | undefined, email: string, phone: string) => {
     setAddForm({
       name: name || "",
@@ -92,18 +104,21 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
     });
   };
 
+  const pickerErrorMessage = (err: unknown) =>
+    `We couldn't open your contacts (${pickerErrorReason(err)}). You can type someone in with Add.`;
+
   const handleAddPickContact = async () => {
     try {
       const picked = await pickContact();
       if (!picked) return;
       const needsChooser = picked.emails.length > 1 || picked.phones.length > 1;
       if (!needsChooser) {
-        applyPickedToAddForm(picked.name, picked.emails[0] || "", picked.phones[0] || "");
+        await finishPick(picked.name, picked.emails[0] || "", picked.phones[0] || "");
         return;
       }
       setPickerChoice({ name: picked.name, emails: picked.emails, phones: picked.phones });
-    } catch {
-      toast.error("Couldn't open your contacts. You can type the name instead.");
+    } catch (err) {
+      toast.error(pickerErrorMessage(err));
     }
   };
   const [importingGoogle, setImportingGoogle] = useState(false);
@@ -198,6 +213,14 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
     fetchContacts();
   }, [fetchContacts]);
 
+  // Bring a just-saved person into view, then let the highlight fade.
+  useEffect(() => {
+    if (!highlightId) return;
+    document.getElementById(`person-${highlightId}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    const t = setTimeout(() => setHighlightId(null), 3000);
+    return () => clearTimeout(t);
+  }, [highlightId, contacts]);
+
   const filtered = contacts.filter((c) => {
     if (!search) return true;
     const q = search.toLowerCase();
@@ -258,6 +281,113 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
     }
   };
 
+  // Every contact a person can already reach, for duplicate matching by
+  // email (any case) or phone (digits only). Returns null when it can't load.
+  const loadExistingRows = async (): Promise<ExistingRow[] | null> => {
+    if (!user) return null;
+    const { data, error } = await supabase
+      .from("recipients")
+      .select("id, email, phone")
+      .eq("user_id", user.id);
+    if (error) {
+      console.error("Couldn't load contacts for matching:", error);
+      return null;
+    }
+    return (data ?? []) as ExistingRow[];
+  };
+
+  // Saves one person, updating a matching saved person instead of adding a
+  // second copy. On update, empty fields never erase saved details.
+  // Keeps `rows` current so later saves in the same batch match too.
+  const saveRecipient = async (
+    c: { name?: string | null; email?: string | null; phone?: string | null },
+    rows: ExistingRow[],
+  ): Promise<{ status: SaveStatus; id?: string }> => {
+    if (!user) return { status: "failed" };
+    const name = c.name?.trim() || null;
+    const email = c.email?.trim() || null;
+    const phone = c.phone?.trim() || null;
+    const existing = findExistingRecipient(rows, { email, phone });
+    if (existing) {
+      const { error } = await supabase
+        .from("recipients")
+        .update({
+          name: name ?? undefined,
+          email: email ?? undefined,
+          phone: phone ?? undefined,
+        })
+        .eq("id", existing.id);
+      if (error) {
+        console.error("Contact update failed:", error);
+        return { status: "failed" };
+      }
+      if (email) existing.email = email;
+      if (phone) existing.phone = phone;
+      return { status: "updated", id: existing.id };
+    }
+    const { data, error } = await supabase
+      .from("recipients")
+      .insert({ user_id: user.id, name: name, email: email, phone: phone })
+      .select("id")
+      .single();
+    if (error || !data) {
+      console.error("Contact insert failed:", error);
+      return { status: "failed" };
+    }
+    rows.push({ id: data.id, email: email, phone: phone });
+    return { status: "added", id: data.id };
+  };
+
+  // Saves the Add form's person (typed or picked) and reports the truth.
+  const saveOneContact = async (name: string, email: string, phone: string): Promise<boolean> => {
+    setAddingContact(true);
+    try {
+      const rows = await loadExistingRows();
+      const result = rows ? await saveRecipient({ name, email, phone }, rows) : { status: "failed" as SaveStatus };
+      if (result.status === "failed") {
+        toast.error(`We couldn't save ${name}. Nothing was saved. Check your connection and tap Save contact again.`);
+        return false;
+      }
+      toast.success(`${name} saved to People`);
+      setAddForm({ name: "", email: "", phone: "" });
+      setShowAddForm(false);
+      setSearch("");
+      await fetchContacts();
+      if (result.id) setHighlightId(result.id);
+      return true;
+    } catch (err) {
+      console.error("Contact save failed:", err);
+      toast.error(`We couldn't save ${name}. Nothing was saved. Check your connection and tap Save contact again.`);
+      return false;
+    } finally {
+      setAddingContact(false);
+    }
+  };
+
+  // After a phone pick (and after "Use these"), save in one step when the
+  // details are complete; otherwise fill the form and say what's missing.
+  const finishPick = async (rawName: string | undefined, rawEmail: string, rawPhone: string) => {
+    const name = rawName?.trim() || "";
+    const email = rawEmail.trim();
+    const phone = rawPhone.trim();
+    applyPickedToAddForm(name, email, phone);
+    if (!email && !phone) {
+      toast.error(
+        `Your phone didn't share a phone number or email for ${name || "that contact"}. Type one in, then tap Save contact.`,
+      );
+      return;
+    }
+    if (email && !isLikelyValidEmail(email)) {
+      toast.error("That email looks incomplete. Fix it, then tap Save contact.");
+      return;
+    }
+    if (!name) {
+      toast.error("Add a name, then tap Save contact.");
+      return;
+    }
+    await saveOneContact(name, email, phone);
+  };
+
   const handleAddContact = async () => {
     if (!user) return;
     const name = addForm.name.trim();
@@ -269,27 +399,7 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
       toast.error("That email looks incomplete — double-check it (missing .com or .net?)");
       return;
     }
-    setAddingContact(true);
-    let existingId: string | null = null;
-    if (email) {
-      const { data } = await supabase.from("recipients").select("id").eq("user_id", user.id).eq("email", email).maybeSingle();
-      if (data) existingId = data.id;
-    }
-    if (!existingId && phone) {
-      const { data } = await supabase.from("recipients").select("id").eq("user_id", user.id).eq("phone", phone).maybeSingle();
-      if (data) existingId = data.id;
-    }
-    if (existingId) {
-      await supabase.from("recipients").update({ name: name || null, email: email || null, phone: phone || null }).eq("id", existingId);
-      toast.success("Contact updated.");
-    } else {
-      await supabase.from("recipients").insert({ user_id: user.id, name: name || null, email: email || null, phone: phone || null });
-      toast.success(`${name} added.`);
-    }
-    setAddForm({ name: "", email: "", phone: "" });
-    setShowAddForm(false);
-    setAddingContact(false);
-    fetchContacts();
+    await saveOneContact(name, email, phone);
   };
 
   const importContacts = async (
@@ -299,32 +409,21 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
     let updated = 0;
     let failed = 0;
     let skipped = 0;
+    const rows = await loadExistingRows();
     for (const c of list) {
       if (!c.email && !c.phone) {
         skipped++;
         continue;
       }
+      if (!rows) {
+        failed++;
+        continue;
+      }
       try {
-        let existingId: string | null = null;
-        if (c.email) {
-          const { data, error } = await supabase.from("recipients").select("id").eq("user_id", user!.id).eq("email", c.email).maybeSingle();
-          if (error) throw error;
-          if (data) existingId = data.id;
-        }
-        if (!existingId && c.phone) {
-          const { data, error } = await supabase.from("recipients").select("id").eq("user_id", user!.id).eq("phone", c.phone).maybeSingle();
-          if (error) throw error;
-          if (data) existingId = data.id;
-        }
-        if (existingId) {
-          const { error } = await supabase.from("recipients").update({ name: c.name, email: c.email, phone: c.phone }).eq("id", existingId);
-          if (error) throw error;
-          updated++;
-        } else {
-          const { error } = await supabase.from("recipients").insert({ user_id: user!.id, name: c.name ?? null, email: c.email ?? null, phone: c.phone ?? null });
-          if (error) throw error;
-          added++;
-        }
+        const result = await saveRecipient(c, rows);
+        if (result.status === "added") added++;
+        else if (result.status === "updated") updated++;
+        else failed++;
       } catch (err) {
         console.error("Import failed for contact:", err);
         failed++;
@@ -350,22 +449,20 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
   };
 
   const handlePhonePicker = async () => {
-    let picked: any[];
+    let picked: Awaited<ReturnType<typeof pickContacts>>;
     try {
-      picked = await (navigator as any).contacts.select(["name", "email", "tel"], { multiple: true });
-    } catch (err: any) {
-      if (err?.name === "AbortError" || /cancel/i.test(err?.message ?? "")) return;
-      toast.error("We couldn't open your contacts. You can add people with the Add button instead.");
+      picked = await pickContacts();
+    } catch (err) {
+      toast.error(pickerErrorMessage(err));
       return;
     }
     if (!picked || picked.length === 0) return;
     setImportingPhone(true);
     try {
-      const list = picked.map((c: any) => ({
-        name: c.name?.[0]?.trim() || undefined,
-        email: c.email?.[0]?.trim() || undefined,
-        phone: c.tel?.[0]?.trim() || undefined,
-      }));
+      const list = picked.map((c) => {
+        const usable = firstUsable(c);
+        return { name: c.name, email: usable.email || undefined, phone: usable.phone || undefined };
+      });
       const { added, updated, failed, skipped } = await importContacts(list);
       reportImportResult(added, updated, failed, skipped);
       fetchContacts();
@@ -541,15 +638,20 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
       {showAddForm && (
         <div className="mx-4 mt-2 mb-3 rounded-2xl bg-card p-4 shadow-card space-y-3 animate-fade-in">
           <p className="text-base font-semibold text-foreground">New contact</p>
-          {contactPickerSupported && (
+          {contactPickerSupported ? (
             <button
               type="button"
               onClick={handleAddPickContact}
-              className="inline-flex items-center gap-2 rounded-full border border-border bg-secondary/40 px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70 transition-colors"
+              disabled={addingContact}
+              className="disabled:opacity-50 inline-flex items-center gap-2 rounded-full border border-border bg-secondary/40 px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70 transition-colors"
             >
               <BookUser className="h-4 w-4" />
               Choose from contacts
             </button>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              Picking from your phone's contacts works in Chrome on Android. You can still type someone in here.
+            </p>
           )}
           <Input
             placeholder="Name (required)"
@@ -678,11 +780,11 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
           {filtered.map((c) => {
             const isSelected = selectedIds.includes(c.id);
             return (
-            <div key={c.id}>
+            <div key={c.id} id={`person-${c.id}`}>
               <div
                 className={`rounded-2xl bg-card p-4 shadow-card flex items-center gap-3 cursor-pointer transition-colors ${
                   selectMode && isSelected ? "ring-2 ring-accent bg-accent/5" : "hover:bg-muted/50"
-                }`}
+                } ${highlightId === c.id ? "ring-2 ring-accent" : ""}`}
                 onClick={() => {
                   if (selectMode) toggleSelect(c.id);
                   else if (editingId !== c.id) handleTap(c);
@@ -776,8 +878,9 @@ export default function PeopleScreen({ onSelectContact }: PeopleScreenProps) {
         phones={pickerChoice?.phones ?? []}
         onCancel={() => setPickerChoice(null)}
         onConfirm={(choice) => {
-          applyPickedToAddForm(pickerChoice?.name, choice.email, choice.phone);
+          const name = pickerChoice?.name;
           setPickerChoice(null);
+          void finishPick(name, choice.email, choice.phone);
         }}
       />
 

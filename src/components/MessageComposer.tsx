@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Carousel, CarouselContent, CarouselItem, CarouselPrevious, CarouselNext, type CarouselApi } from "@/components/ui/carousel";
 import { Mail, MessageSquare, Check, User, AlertCircle, Pencil, Camera, X, Mic, Loader2, BookUser } from "lucide-react";
 import { toast } from "sonner";
-import { isContactPickerSupported, pickContact } from "@/lib/contactPicker";
+import { isContactPickerSupported, pickContact, pickerErrorReason } from "@/lib/contactPicker";
 import ContactDetailsChooser from "@/components/ContactDetailsChooser";
 import { getSmsCapability, type SmsCapability } from "@/lib/deviceCapabilities";
 import { useMembership, FREE_WORDS_TOTAL } from "@/hooks/useMembership";
@@ -505,8 +505,8 @@ export default function MessageComposer({ onBack, prefill }: MessageComposerProp
         return;
       }
       setPickerChoice({ name: picked.name, emails: picked.emails, phones: picked.phones });
-    } catch {
-      toast.error("Couldn't open your contacts. You can type the name instead.");
+    } catch (err) {
+      toast.error(`We couldn't open your contacts (${pickerErrorReason(err)}). You can type the name instead.`);
     }
   };
 
