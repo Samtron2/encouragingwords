@@ -26,6 +26,7 @@ export type Database = {
           name: string
           occasion_tags: string[]
         }
+        ComputedFields: never
         Insert: {
           active?: boolean
           created_at?: string
@@ -61,6 +62,7 @@ export type Database = {
           status: string
           template_name: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           error_message?: string | null
@@ -93,6 +95,7 @@ export type Database = {
           transactional_email_ttl_minutes: number
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           auth_email_ttl_minutes?: number
           batch_size?: number
@@ -121,6 +124,7 @@ export type Database = {
           token: string
           used_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -155,6 +159,7 @@ export type Database = {
           stripe_checkout_session_id: string | null
           stripe_payment_intent_id: string | null
         }
+        ComputedFields: never
         Insert: {
           access_until?: string | null
           created_at?: string
@@ -202,6 +207,7 @@ export type Database = {
           occasion_type: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           contact_id?: string | null
           created_at?: string
@@ -245,6 +251,7 @@ export type Database = {
           visual_emoji: string | null
           visual_image_url: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -284,6 +291,7 @@ export type Database = {
           user_id: string
           visual_id: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           delivery_method: string
@@ -332,6 +340,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           birthday_reminders?: boolean
           created_at?: string
@@ -369,6 +378,7 @@ export type Database = {
           p256dh: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           auth: string
           created_at?: string
@@ -398,6 +408,7 @@ export type Database = {
           phone: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email?: string | null
@@ -433,6 +444,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           cancel_at_period_end?: boolean
           created_at?: string
@@ -467,6 +479,7 @@ export type Database = {
           metadata: Json | null
           reason: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -489,6 +502,7 @@ export type Database = {
           id: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -507,6 +521,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           id?: string
           role?: Database["public"]["Enums"]["app_role"]
@@ -562,7 +577,7 @@ export type Database = {
         }
         Returns: number
       }
-      my_membership: { Args: never; Returns: Json }
+      my_membership: { Args: Record<PropertyKey, never>; Returns: Json }
       read_email_batch: {
         Args: { batch_size: number; queue_name: string; vt: number }
         Returns: {
